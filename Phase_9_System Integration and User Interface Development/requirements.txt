@@ -1,16 +1,22 @@
-streamlit
-transformers
-peft
-bitsandbytes
-accelerate
-faiss-cpu
-rank_bm25
-sentence-transformers
-shap
-xgboost
-scikit-learn
-fastapi
-uvicorn
-pydantic
+# Phase 9 requirements (Colab T4 or local NVIDIA GPU).
+# torch is NOT listed: Colab ships a CUDA build; locally install it first from pytorch.org.
+# Minimum versions are given because Colab updates its own packages; these are the
+# versions the 4-bit Qwen2.5 + LoRA path needs.
+transformers>=4.45
+peft>=0.13
+bitsandbytes>=0.45
+accelerate>=1.0
+sentence-transformers>=3.0
+faiss-cpu>=1.8
+rank_bm25==0.2.2
+xgboost>=2.0
+scikit-learn>=1.3
+shap>=0.45
+joblib
 pandas
 numpy
+requests
+streamlit>=1.35
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.0

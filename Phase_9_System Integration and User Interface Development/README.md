@@ -4,79 +4,60 @@
 
 ---
 
-## 📌 Overview
-Phase 9 transitions our backend clinical decision engines—combining Phase 5 XGBoost triage, Phase 4 & 6 fine-tuned Qwen2.5-3B LLM, Phase 7 FAISS Vector RAG, and Phase 8 Explainability & Safety Guardrails—into an interactive, web-based Streamlit User Interface and API layer.
+## Overview
+Phase 9 joins the earlier phases into one system with a Streamlit interface:
 
-The Streamlit interface acts as a real-time clinical dashboard for emergency clinicians, enabling seamless patient data entry, live local GPU inference, dynamic risk alerts, visual SHAP explainability, clickable RAG source citations, and raw consolidated JSON inspection.
+| Component | Phase | File |
+| --- | --- | --- |
+| XGBoost ESI triage (11 structured features) | 5 / 8 | `Phase_08_.../models/triage_ml_model.pkl` |
+| Fine-tuned Qwen2.5-3B-Instruct (LoRA, 4-bit) | 4 / 6 | `Phase_04_.../fine_tuned_qwen/` |
+| Rule-based risk and recommendation engine | 6 | `Phase 6 .../risk_assessment.py`, `recommendation_engine.py` |
+| MedCPT + BM25 hybrid RAG with RRF (ESI Handbook, Tintinalli) | 7 | `Phase_07_.../vector_db/*.jsonl` |
+| SHAP, vitals and LLM guardrails, citation checks | 8 | `Phase_08_.../backend/` |
+| Integration backend + UI | 9 | `backend.py`, `app.py` |
 
----
+The system is a **research prototype for decision support only**. Every output is meant for clinician review.
 
-## 📁 Repository Directory Structure & File Locations
+## Files in this folder
 
-To run the pipeline and Streamlit UI on a local GPU workstation/laptop, ensure all required model weights, vector database files, and backend scripts are placed in the following project directory layout:
+| File | Purpose |
+| --- | --- |
+| `backend.py` | All pipeline logic, no UI code. Imported by the UI and by the Phase 10 evaluation notebook. |
+| `app.py` | Streamlit interface. |
+| `colab_launcher.ipynb` | Runs everything on a free Google Colab T4 GPU, with a public link to the UI. |
+| `scaler_params.json` | Phase 3 StandardScaler values, recovered exactly from the data (see below). |
+| `requirements.txt` | Python dependencies (torch comes from Colab or pytorch.org). |
 
-```text
-Project_Root/
-├── requirements.txt                          # Project dependency specifications
-├── app.py                                    # Unified Streamlit Dashboard & In-Process RAG API
-├── Phase_04_LLM_Selection_and_Fine_Tuning/
-│   └── fine_tuned_qwen/                      # Phase 4 LoRA Adapter Weights & Tokenizer
-│       ├── adapter_config.json
-│       ├── adapter_model.safetensors
-│       ├── tokenizer.json
-│       ├── tokenizer_config.json
-│       └── special_tokens_map.json
-├── Phase_07_RAG_Integration/
-│   ├── api/
-│   │   └── search_api.py                     # Hybrid Search REST API Service
-│   └── vector_db/                            # Chunked Medical Text JSONL Files
-│       ├── esi_children.jsonl
-│       ├── esi_parents.jsonl
-│       ├── tint_children.jsonl
-│       └── tint_parents.jsonl
-└── Phase_08_Explainability_Safety_and_Validation/
-    ├── models/
-    │   └── triage_ml_model.pkl              # Saved XGBoost ML Classifier
-    └── backend/                              # Phase 8 Pipeline & Guardrail Modules
-        ├── phase8_integration.py             # Master Pipeline Engine (Phase8Pipeline)
-        ├── explainability_ml.py             # SHAP Attribution Module
-        ├── vitals_guardrails.py             # Deterministic Vitals Boundary Net
-        ├── rag_validation.py                # Retrieval Precision Evaluator
-        ├── citation_verifier.py             # RAG Citation & Faithfulness Checker
-        ├── llm_guardrails.py                # Output Safety Filter Rules
-        └── llm_explainability.py            # Token Logit Confidence & Rationale Extractor
+## Run on Google Colab (recommended, no local GPU needed)
+1. Open `colab_launcher.ipynb` in Colab and choose **Runtime → Change runtime type → T4 GPU**.
+2. Add a `GITHUB_TOKEN` secret (🔑 icon): a classic GitHub token with the `repo` scope.
+3. Run the cells in order. Step 5 prints a `https://….trycloudflare.com` link to the UI.
 
+The RAG index and scaler are cached in Google Drive, so a Colab restart is quick.
+
+## Run on a local GPU machine
+```bash
+git lfs install && git lfs pull            # fetch the real LoRA weights (see below)
+python -m venv venv && source venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install -r "Phase_9_System Integration and User Interface Development/requirements.txt"
+export PROJECT_ROOT=$(pwd)
+streamlit run "Phase_9_System Integration and User Interface Development/app.py"
 ```
-⚙️ Environment Setup & InstallationHardware & Software Prerequisites
-- OS: Linux (Ubuntu 20.04/22.04/24.04) or Windows 10/11 (via WSL2 or Native Python)
-- GPU: NVIDIA GPU with $\ge 8\text{ GB}$ VRAM (e.g., RTX 3060, RTX 4060, or workstation equivalent)
-- Python: Python 3.10 or 3.11
----
+`CDSS_USE_LLM=0` starts a CPU-only mode (XGBoost + RAG + rules, no Qwen) for quick UI checks.
 
- ## Step 1: Clone Repository & Set Up Virtual Environment
- Open your terminal in the project root directory and create a clean isolated environment:
-# Clone the repository
-- git clone <YOUR_REPOSITORY_URL>
-- cd Phase_9_System Integration and User Interface Development
+## What was fixed for Colab (December 2026)
 
-# Create a Python virtual environment
-python3 -m venv venv
+| # | Problem in the first version | Fix |
+| --- | --- | --- |
+| 1 | Paths were built from the Phase 9 folder, but the model and RAG folders are at the repo root, so imports failed and RAG files loaded as empty lists without an error | All paths come from `PROJECT_ROOT`; `check_paths()` reports anything missing |
+| 2 | The Phase 7 URL was a pasted markdown link, so every RAG validation call failed silently and no citations appeared | Plain `http://127.0.0.1:8002` |
+| 3 | The ML model was fed made-up scaling values (and Celsius against Fahrenheit training data) | Real scaler recovered from the Phase 3 data (fit error < 1e-13); Celsius input converted exactly |
+| 4 | Streamlit is unreachable on Colab | Cloudflare tunnel in `colab_launcher.ipynb` |
+| 5 | MedCPT embeddings of all 2,066 chunks were recomputed at every start | FAISS index saved to the cache folder and reused |
+| 6 | The LoRA adapter is stored with Git LFS; a ZIP download gives a 133-byte pointer, so the fine-tuned model cannot load | Launcher runs `git lfs pull`; the backend checks the file size and says so clearly |
+| 7 | The Phase 6 rule engine was not used | Rule engine merged with the LLM output; the more conservative risk level is kept |
+| + | LLM confidence was fixed at 0.90 and unreadable answers defaulted to ESI 2 | Confidence = token probability of the ESI digit; unreadable answers are marked invalid; greedy decoding |
+| + | RAG scores were a constant 0.95 | Real reciprocal-rank-fusion scores |
 
-# Activate virtual environment
-# On Linux/macOS:
-source venv/bin/activate
-# On Windows PowerShell:
-.\venv\Scripts\Activate.ps1
-
-## Step 2: Install PyTorch & Project Dependencies
-Install CUDA-enabled PyTorch first, then install the package requirements:Bash# Install PyTorch with CUDA 12.1 support
-pip install torch torchvision torchaudio --index-url [https://download.pytorch.org/whl/cu121](https://download.pytorch.org/whl/cu121)
-
-# Install required project dependencies
-pip install -r requirements.txt
-
-🚀 How to Run the Application Locally
-Launch Command
-In your activated terminal, execute:
-
-streamlit run app.py
+Retrieval uses hybrid search with reciprocal rank fusion. The BGE re-ranker described in the Phase 7 design is not part of this version.

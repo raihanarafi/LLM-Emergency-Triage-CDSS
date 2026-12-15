@@ -1,0 +1,82 @@
+{
+  "source": "Recovered from MIETIC-validate-samples.csv vs preprocessed_dataset.csv (Phase 3)",
+  "temperature_unit_in_training_data": "F",
+  "fit_report": {
+    "age": "max fit error 6.66e-16 on 50 rows",
+    "temperature": "max fit error 8.89e-14 on 33 rows",
+    "heartrate": "max fit error 2.22e-15 on 38 rows",
+    "resprate": "max fit error 8.88e-16 on 36 rows",
+    "o2sat": "max fit error 1.20e-14 on 37 rows",
+    "sbp": "max fit error 1.78e-15 on 37 rows",
+    "dbp": "max fit error 1.33e-15 on 36 rows",
+    "pain": "max fit error 1.78e-15 on 38 rows"
+  },
+  "params_fahrenheit": {
+    "age": {
+      "mean": 60.11349919880001,
+      "std": 18.83265586438052
+    },
+    "temperature": {
+      "mean": 98.08999999999996,
+      "std": 0.6888396039717783
+    },
+    "heartrate": {
+      "mean": 86.71999999999998,
+      "std": 17.792178056662987
+    },
+    "resprate": {
+      "mean": 17.94,
+      "std": 3.3251165393110655
+    },
+    "o2sat": {
+      "mean": 98.17999999999999,
+      "std": 2.141868343292841
+    },
+    "sbp": {
+      "mean": 139.35999999999999,
+      "std": 21.07297795756451
+    },
+    "dbp": {
+      "mean": 77.30000000000001,
+      "std": 11.870130580579138
+    },
+    "pain": {
+      "mean": 5.200000000000003,
+      "std": 3.807886552931955
+    }
+  },
+  "params_celsius": {
+    "age": {
+      "mean": 60.11349919880001,
+      "std": 18.83265586438052
+    },
+    "temperature": {
+      "mean": 36.71666666666665,
+      "std": 0.3826886688732102
+    },
+    "heartrate": {
+      "mean": 86.71999999999998,
+      "std": 17.792178056662987
+    },
+    "resprate": {
+      "mean": 17.94,
+      "std": 3.3251165393110655
+    },
+    "o2sat": {
+      "mean": 98.17999999999999,
+      "std": 2.141868343292841
+    },
+    "sbp": {
+      "mean": 139.35999999999999,
+      "std": 21.07297795756451
+    },
+    "dbp": {
+      "mean": 77.30000000000001,
+      "std": 11.870130580579138
+    },
+    "pain": {
+      "mean": 5.200000000000003,
+      "std": 3.807886552931955
+    }
+  }
+}
