@@ -354,16 +354,24 @@ def load_qwen():
     from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
     from peft import PeftModel
 
+    test_model = os.environ.get("CDSS_TEST_MODEL")
+    if test_model:
+        # code-path testing only (e.g. Qwen/Qwen2.5-0.5B-Instruct on CPU); never used for results
+        log.warning("CDSS_TEST_MODEL=%s: running a small base model WITHOUT the LoRA adapter", test_model)
+        tok = AutoTokenizer.from_pretrained(test_model)
+        model = AutoModelForCausalLM.from_pretrained(test_model, torch_dtype=torch.float32).eval()
+        return tok, model
+
     if not torch.cuda.is_available():
         raise RuntimeError("No GPU found. In Colab: Runtime > Change runtime type > T4 GPU.")
+    if not lora_weights_ok():
+        raise RuntimeError(f"LoRA weights missing or a Git LFS pointer in {QWEN_LORA_PATH}. "
+                           "Run `git lfs install && git lfs pull` in the repo folder.")
     bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                              bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
     tok = AutoTokenizer.from_pretrained(BASE_MODEL_ID, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(BASE_MODEL_ID, quantization_config=bnb,
                                                  device_map="auto", trust_remote_code=True)
-    if not lora_weights_ok():
-        raise RuntimeError(f"LoRA weights missing or a Git LFS pointer in {QWEN_LORA_PATH}. "
-                           "Run `git lfs install && git lfs pull` in the repo folder.")
     model = PeftModel.from_pretrained(model, QWEN_LORA_PATH)
     log.info("Loaded LoRA adapter from %s", QWEN_LORA_PATH)
     model.eval()
@@ -375,28 +383,107 @@ def _chat(system: str, user: str) -> str:
             f"<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n")
 
 
-def _generate(prompt: str, max_new_tokens: int, want_scores: bool = False):
+class _StopAtJSONEnd:
+    """Stop generating once the JSON object opened by the prefill is closed."""
+
+    def __init__(self, tok, prompt_len: int, prefill: str):
+        self.tok, self.prompt_len, self.prefill = tok, prompt_len, prefill
+
+    def __call__(self, input_ids, scores, **kwargs) -> bool:
+        text = self.prefill + self.tok.decode(input_ids[0][self.prompt_len:], skip_special_tokens=True)
+        return _json_end(text) is not None
+
+
+def _json_end(text: str) -> Optional[int]:
+    """Index just after the first balanced top-level {...}, ignoring braces inside strings."""
+    depth, in_str, esc = 0, False, False
+    for i, ch in enumerate(text):
+        if in_str:
+            esc = (ch == "\\") and not esc
+            if ch == '"' and not esc:
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def _generate(prompt: str, max_new_tokens: int, stop_json_prefill: Optional[str] = None) -> str:
     import torch
+    from transformers import StoppingCriteriaList
     tok, model = load_qwen()
     inputs = tok(prompt, return_tensors="pt").to(model.device)
+    plen = inputs["input_ids"].shape[1]
+    stopping = (StoppingCriteriaList([_StopAtJSONEnd(tok, plen, stop_json_prefill)])
+                if stop_json_prefill is not None else None)
     with torch.no_grad():
         out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                             return_dict_in_generate=True, output_scores=want_scores,
+                             stopping_criteria=stopping, pad_token_id=tok.eos_token_id)
+    return tok.decode(out[0][plen:], skip_special_tokens=True)
+
+
+# ---- LLM triage: reason first, then read the model's probability for ESI 1-5 -----------------
+TRIAGE_SYSTEM = ("You are an expert emergency department triage clinician using the Emergency Severity "
+                 "Index (ESI, version 4). Read the patient narrative and reason briefly (under 120 words) "
+                 "through the ESI decision points: (A) immediate life-saving intervention needed -> ESI 1; "
+                 "(B) high-risk situation, confusion/lethargy, severe pain or distress -> ESI 2; "
+                 "(C) number of resources needed: two or more -> ESI 3, one -> ESI 4, none -> ESI 5; "
+                 "(D) danger-zone vital signs may raise ESI 3 to ESI 2.")
+TRIAGE_REASONING_TOKENS = int(os.environ.get("TRIAGE_REASONING_TOKENS", "220"))
+FINAL_ESI_CUE = "\n\nFinal answer - ESI level (1-5):"
+
+
+def _digit_token_ids(tok) -> Dict[int, List[int]]:
+    """Token ids that spell each ESI digit, with and without a leading space."""
+    ids = {}
+    for d in range(1, 6):
+        cands = set()
+        for s in (str(d), " " + str(d)):
+            enc = tok.encode(s, add_special_tokens=False)
+            if len(enc) == 1:
+                cands.add(enc[0])
+        ids[d] = sorted(cands)
+    return ids
+
+
+def esi_distribution(prompt_with_cue: str, max_steps: int = 8) -> Dict[int, float]:
+    """
+    Generate a few tokens after the cue and stop at the first ESI digit (1-5) the model writes.
+    At that step, read the probability of each digit (renormalised over 1-5). This works
+    whether the model answers "4", " 4" or "ESI-4".
+    """
+    import torch
+    tok, model = load_qwen()
+    inputs = tok(prompt_with_cue, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=max_steps, do_sample=False,
+                             return_dict_in_generate=True, output_scores=True,
                              pad_token_id=tok.eos_token_id)
-    new_ids = out.sequences[0][inputs["input_ids"].shape[1]:]
-    text = tok.decode(new_ids, skip_special_tokens=True)
-    return text, new_ids, (out.scores if want_scores else None), tok
-
-
-TRIAGE_SYSTEM = ("You are an expert emergency department triage clinician. Read the patient narrative "
-                 "and assign an Emergency Severity Index (ESI) level from 1 (most urgent) to 5 "
-                 "(least urgent). Reply with JSON only: "
-                 '{"predicted_esi": <1-5>, "reason": "<one or two sentences>"}')
+    digit_ids = _digit_token_ids(tok)
+    id_to_digit = {i: d for d, ids in digit_ids.items() for i in ids}
+    new_ids = out.sequences[0][inputs["input_ids"].shape[1]:].tolist()
+    for step, tid in enumerate(new_ids):
+        if tid in id_to_digit:
+            probs = torch.softmax(out.scores[step][0].float(), dim=-1)
+            raw = {d: float(sum(probs[i].item() for i in ids)) for d, ids in digit_ids.items()}
+            mass = sum(raw.values())
+            dist = {d: p / mass for d, p in raw.items()}
+            dist["_digit_mass"] = mass
+            return dist
+    dist = {d: 0.0 for d in range(1, 6)}
+    dist["_digit_mass"] = 0.0
+    return dist
 
 
 def parse_esi(text: str) -> Optional[int]:
-    """Read an ESI level from model text; None if not readable."""
-    for pat in (r'"predicted_esi"\s*:\s*"?([1-5])', r"\bESI\s*(?:level)?\s*[:=]?\s*([1-5])\b",
+    """Read an ESI level from free text (used only for logging and comparison)."""
+    for pat in (r'"predicted_esi"\s*:\s*"?([1-5])', r"\bESI[\s\-]*(?:level)?\s*[:=]?\s*([1-5])\b",
                 r"\blevel\s*([1-5])\b"):
         m = re.search(pat, text, re.IGNORECASE)
         if m:
@@ -405,41 +492,71 @@ def parse_esi(text: str) -> Optional[int]:
 
 
 def llm_predict_triage(narrative: str) -> Dict[str, Any]:
-    import torch
-    text, new_ids, scores, tok = _generate(_chat(TRIAGE_SYSTEM, narrative), 128, want_scores=True)
-    esi = parse_esi(text)
-    confidence = 0.0
-    if esi is not None:
-        # probability the model gave to the ESI digit at the step it wrote it
-        digit_ids = {d: tok.convert_tokens_to_ids(str(d)) for d in range(1, 6)}
-        for step, tid in enumerate(new_ids.tolist()):
-            if tid in digit_ids.values():
-                probs = torch.softmax(scores[step][0].float(), dim=-1)
-                confidence = float(probs[tid].item())
-                break
-    return {"predicted_esi": esi, "confidence": round(confidence, 4),
-            "valid": esi is not None, "reason": text.strip()}
+    """
+    Step 1: the fine-tuned model writes its reasoning (its trained style).
+    Step 2: the prompt is extended with "Final ESI level:" and ONE forward pass gives the
+            probability of each digit 1-5. Prediction = most likely level; confidence = its
+            probability. (The old version scored the first digit in the text, e.g. the "2" of
+            "24-year-old", so its confidence was not the ESI confidence.)
+    """
+    prompt = _chat(TRIAGE_SYSTEM, narrative)
+    reasoning = _generate(prompt, TRIAGE_REASONING_TOKENS).strip()
+    dist = esi_distribution(prompt + reasoning + FINAL_ESI_CUE)
+    mass = dist.pop("_digit_mass")
+    esi = max(dist, key=dist.get)
+    return {
+        "predicted_esi": esi if mass > 0.05 else None,
+        "confidence": round(dist[esi], 4),
+        "esi_probabilities": {str(d): round(p, 4) for d, p in dist.items()},
+        "digit_probability_mass": round(mass, 4),
+        "esi_stated_in_reasoning": parse_esi(reasoning),
+        "valid": mass > 0.05,
+        "reason": reasoning,
+    }
 
 
+# ---- LLM CDSS: answer is started as JSON so it cannot be lost after long prose -------------
 CDSS_SYSTEM = """You are an Emergency Medicine Clinical Decision Support System (CDSS).
-Use ONLY the retrieved guideline passages and the patient data. Output one valid JSON object, no markdown:
+Use ONLY the retrieved guideline passages and the patient data. ESI meaning: 1 = immediate
+life-saving intervention, 2 = high risk, 3 = two or more resources, 4 = one resource, 5 = none.
+Answer with ONE JSON object and nothing else:
 {"possible_conditions": [...], "recommended_tests": [...], "treatment_considerations": [...],
- "clinical_reasoning": "<rationale that names the guideline source>"}
+ "clinical_reasoning": "<two or three sentences that name the guideline source and page>"}
 
 RETRIEVED GUIDELINES:
 """
+CDSS_PREFILL = '{"possible_conditions": ["'
+CDSS_MAX_TOKENS = int(os.environ.get("CDSS_MAX_TOKENS", "400"))
+CDSS_LIST_KEYS = ("possible_conditions", "recommended_tests", "treatment_considerations")
 
 
 def _parse_json(text: str) -> Optional[Dict[str, Any]]:
     cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE)
-    m = re.search(r"\{.*\}", cleaned, re.DOTALL)
-    if not m:
+    start = cleaned.find("{")
+    if start < 0:
         return None
-    s = re.sub(r",\s*([}\]])", r"\1", m.group(0))
+    end = _json_end(cleaned[start:])
+    if end is None:
+        return None
+    s = re.sub(r",\s*([}\]])", r"\1", cleaned[start:start + end])
     try:
-        return json.loads(s)
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
         return None
+
+
+def _salvage_json(text: str) -> Dict[str, Any]:
+    """Recover whatever list items and reasoning were written before the output was cut off."""
+    out: Dict[str, Any] = {}
+    for key in CDSS_LIST_KEYS:
+        m = re.search(rf'"{key}"\s*:\s*\[(.*?)(\]|$)', text, re.DOTALL)
+        if m:
+            out[key] = [s.strip() for s in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)) if s.strip()]
+    m = re.search(r'"clinical_reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', text, re.DOTALL)
+    if m:
+        out["clinical_reasoning"] = m.group(1).strip()
+    return out
 
 
 def rule_based_cdss(clinical_input: Dict[str, Any]) -> Dict[str, Any]:
@@ -461,6 +578,10 @@ def merge_cdss(llm_part: Dict[str, Any], rules: Dict[str, Any]) -> Dict[str, Any
                 out.append(item.strip())
         return out
 
+    if llm_part.get("possible_conditions"):
+        # the rule engine's "no pattern matched" placeholder is noise when the LLM listed conditions
+        rules = {**rules, "possible_conditions": [c for c in rules.get("possible_conditions", [])
+                                                  if not str(c).startswith("No specific rule-based pattern")]}
     llm_risk, rule_risk = llm_part.get("risk_level", "Unknown"), rules.get("risk_level", "Unknown")
     risk = llm_risk if order.get(llm_risk, 0) >= order.get(rule_risk, 0) else rule_risk
     return {
@@ -474,6 +595,7 @@ def merge_cdss(llm_part: Dict[str, Any], rules: Dict[str, Any]) -> Dict[str, Any
         "clinical_reasoning": llm_part.get("clinical_reasoning", ""),
         "requires_human_review": bool(llm_part.get("requires_human_review") or rules.get("requires_human_review")),
         "valid": bool(llm_part.get("valid")),
+        "parse_status": llm_part.get("parse_status", "n/a"),
         "raw_output": llm_part.get("raw_output", ""),
     }
 
@@ -493,18 +615,24 @@ def llm_generate_cdss(clinical_input: Dict[str, Any]) -> Dict[str, Any]:
         log.error("RAG retrieval for CDSS prompt failed: %s", e)
 
     user = f"Patient symptoms: {symptoms}\nVitals: {json.dumps(vitals)}\nFinal triage ESI: {esi}"
-    text, *_ = _generate(_chat(CDSS_SYSTEM + (context or "None retrieved."), user), 384)
+    prompt = _chat(CDSS_SYSTEM + (context or "None retrieved."), user) + CDSS_PREFILL
+    text = CDSS_PREFILL + _generate(prompt, CDSS_MAX_TOKENS, stop_json_prefill=CDSS_PREFILL)
     parsed = _parse_json(text)
+    status = "complete"
+    if parsed is None:
+        parsed = _salvage_json(text)
+        status = "partial (output cut off; items recovered)" if any(parsed.get(k) for k in CDSS_LIST_KEYS) else "failed"
 
     llm_part = {
         "risk_level": "High" if esi <= 2 else "Moderate" if esi == 3 else "Low",
-        "possible_conditions": (parsed or {}).get("possible_conditions", []),
-        "recommended_tests": (parsed or {}).get("recommended_tests", []),
-        "treatment_considerations": (parsed or {}).get("treatment_considerations", []),
-        "clinical_reasoning": (parsed or {}).get("clinical_reasoning", text.strip()),
-        "warnings": [] if parsed else ["LLM output was not valid JSON; rule-based items shown."],
-        "requires_human_review": esi <= 2 or parsed is None,
-        "valid": parsed is not None,
+        "possible_conditions": parsed.get("possible_conditions", []),
+        "recommended_tests": parsed.get("recommended_tests", []),
+        "treatment_considerations": parsed.get("treatment_considerations", []),
+        "clinical_reasoning": parsed.get("clinical_reasoning", ""),
+        "warnings": [] if status == "complete" else [f"LLM CDSS output {status}."],
+        "requires_human_review": esi <= 2 or status == "failed",
+        "valid": status != "failed",
+        "parse_status": status,
         "raw_output": text,
     }
     return merge_cdss(llm_part, rule_based_cdss(clinical_input))
