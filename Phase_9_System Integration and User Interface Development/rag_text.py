@@ -44,7 +44,7 @@ def _is_running_or_toc(line: str) -> bool:
 
 def _tidy(s: str) -> str:
     s = re.sub(r"<br\s*/?>", " / ", s)
-    s = re.sub(r"[*_`#]+", "", s)
+    s = re.sub(r"[*_`#]+", "", s).replace("\\", " ")
     return re.sub(r"\s+", " ", s).strip(" -|:")
 
 
