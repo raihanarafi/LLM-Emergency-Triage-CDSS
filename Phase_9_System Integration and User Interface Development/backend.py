@@ -638,6 +638,58 @@ def llm_generate_cdss(clinical_input: Dict[str, Any]) -> Dict[str, Any]:
     return merge_cdss(llm_part, rule_based_cdss(clinical_input))
 
 
+# ---- vitals for the LLM (RQ II: narrative + structured vitals) -----------------------------
+import contextvars
+_current_patient = contextvars.ContextVar("cdss_current_patient", default=None)
+LLM_SEES_VITALS = os.environ.get("CDSS_LLM_SEES_VITALS", "1") == "1"   # set "0" for the narrative-only ablation
+
+
+def vitals_sentence(p: Dict[str, Any]) -> str:
+    """Vitals written the way MIETIC (the fine-tuning data) writes them inside the narrative."""
+    def num(k):
+        v = p.get(k)
+        try:
+            return None if v is None or (isinstance(v, float) and np.isnan(v)) else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    parts = []
+    if num("sbp") is not None and num("dbp") is not None:
+        parts.append(f"blood pressure {num('sbp'):.0f}/{num('dbp'):.0f}")
+    for key, label, fmt in (("hr", "heart rate", "{:.0f}"), ("rr", "respiratory rate", "{:.0f}"),
+                            ("spo2", "SpO2", "{:.0f}%")):
+        if num(key) is not None:
+            parts.append(f"{label} {fmt.format(num(key))}")
+    if num("temp") is not None:
+        parts.append(f"temperature {num('temp'):.1f} °C ({c_to_f(num('temp')):.1f} °F)")
+    if num("pain") is not None:
+        parts.append(f"pain {num('pain'):.0f}/10")
+    if not parts:
+        return ""
+    body = parts[0] if len(parts) == 1 else (" and ".join(parts) if len(parts) == 2
+                                             else ", ".join(parts[:-1]) + ", and " + parts[-1])
+    s = f"On arrival, vital signs were {body}."
+    transport = str(p.get("arrival_transport") or "").strip().upper()
+    if transport == "AMBULANCE":
+        s += " The patient was transported by ambulance."
+    elif transport == "WALK IN":
+        s += " The patient walked in."
+    return s
+
+
+def _llm_triage_with_vitals(narrative: str) -> Dict[str, Any]:
+    p = _current_patient.get()
+    text = narrative
+    if LLM_SEES_VITALS and p:
+        vs = vitals_sentence(p)
+        if vs:
+            text = f"{narrative.rstrip()} {vs}"
+    out = llm_predict_triage(text)
+    log.info("LLM triage input: %s", text[-220:])
+    out["llm_input"] = text
+    return out
+
+
 # =============================================================================
 # 5. FULL PIPELINE (Phase 8)
 # =============================================================================
@@ -653,7 +705,7 @@ def get_pipeline(load_llm: bool = True):
     url = start_phase7_service()
     if load_llm:
         load_qwen()
-        triage_fn, cdss_fn = llm_predict_triage, llm_generate_cdss
+        triage_fn, cdss_fn = _llm_triage_with_vitals, llm_generate_cdss
     else:
         triage_fn = lambda narrative: {"predicted_esi": None, "confidence": 0.0, "valid": False,
                                        "reason": "LLM disabled (CPU test mode)"}
@@ -677,6 +729,10 @@ def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = T
         "arrival_transport": patient.get("arrival_transport", "WALK IN"),
     }
     t0 = time.time()
-    result = get_pipeline(load_llm).evaluate_from_raw(patient.get("patient_id", "UNKNOWN"), raw, narrative)
+    token = _current_patient.set(patient)          # lets the LLM triage step see this patient's vitals
+    try:
+        result = get_pipeline(load_llm).evaluate_from_raw(patient.get("patient_id", "UNKNOWN"), raw, narrative)
+    finally:
+        _current_patient.reset(token)
     result["latency_seconds"] = round(time.time() - t0, 2)
     return result

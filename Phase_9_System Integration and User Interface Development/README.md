@@ -59,5 +59,6 @@ streamlit run "Phase_9_System Integration and User Interface Development/app.py"
 | 7 | The Phase 6 rule engine was not used | Rule engine merged with the LLM output; the more conservative risk level is kept |
 | + | LLM confidence was fixed at 0.90 and unreadable answers defaulted to ESI 2 | Confidence = token probability of the ESI digit; unreadable answers are marked invalid; greedy decoding |
 | + | RAG scores were a constant 0.95 | Real reciprocal-rank-fusion scores |
+| + | Qwen saw only the narrative, never the vital signs | A vitals sentence in the MIETIC style is added to Qwen's triage input (RQ II: narrative + vitals). `CDSS_LLM_SEES_VITALS=0` switches it off for the narrative-only ablation |
 
 Retrieval uses hybrid search with reciprocal rank fusion. The BGE re-ranker described in the Phase 7 design is not part of this version.
