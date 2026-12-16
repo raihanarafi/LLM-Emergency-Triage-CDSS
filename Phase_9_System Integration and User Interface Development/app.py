@@ -261,15 +261,17 @@ if "result" in st.session_state:
         st.markdown("**Guideline passages retrieved for this patient**")
         if result.get("rag_search_query"):
             st.caption(f"Search query written from the narrative: *{result['rag_search_query']}*")
-        if not exp["rag_citations"]:
+        passages = result.get("rag_passages") or []
+        if not passages:
             st.warning("No guideline passages retrieved.")
-        for i, cite in enumerate(exp["rag_citations"], 1):
-            src = "ESI Handbook v4" if cite["source"] == "ESI_Handbook" else "Tintinalli's Manual"
-            title = cite.get("section_title") or cite.get("chapter") or "Guideline"
-            with st.expander(f"{i}. {src}, p. {cite.get('page')}: {title[:70]}"):
-                if cite.get("chapter") and cite.get("section_title"):
-                    st.caption(cite["chapter"])
-                st.write(cite.get("snippet", ""))
+        for i, p in enumerate(passages, 1):
+            where = " · ".join(x for x in (p.get("chapter"), p.get("section_title")) if x)
+            st.markdown(f"**{i}. {p['book']}**, p. {p['page_number']}  \n"
+                        f"<span style='opacity:0.75'>{where}</span>", unsafe_allow_html=True)
+            st.markdown("> " + (p.get("excerpt") or "").replace("\n", " "))
+            with st.expander("Full passage"):
+                for line in (p.get("passage") or "").splitlines():
+                    st.markdown(("- " + line) if " — " in line else line)
         st.caption(f"Grounding (share of the reasoning supported by these passages): "
                    f"{safety['faithfulness_score']:.0%} · LLM safety check: {safety['llm_guardrail_status']}")
 

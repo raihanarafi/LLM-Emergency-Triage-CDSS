@@ -205,6 +205,9 @@ class RAGEngine:
                          if not any(k in c.get("chapter", "").lower() for k in EXCLUDED_CHAPTER_KEYWORDS)]
         self.parent_by_id = {p["id"]: p for p in parents}
         self.texts = [c["text"] for c in self.children]
+        import rag_text
+        self._rt = rag_text
+        self.meta = rag_text.build_metadata(self.children)       # chapter/section rebuilt from the text
         # skip passages that carry no clinical content: references, reading lists, very short fragments
         junk = re.compile(r"further reading|references|bibliography|^\s*\|?\s*table of contents", re.I)
         self.useful = np.array([len(t) >= 200 and not junk.search((c.get("chapter") or "") + " " + t[:80])
@@ -313,20 +316,44 @@ class RAGEngine:
         ranked = self.rerank(query, [i for i, _ in fused[:20]]) if use_reranker else fused
         results = []
         for idx, score in ranked[:top_k]:
-            child = self.children[idx]
-            parent = self.parent_by_id.get(child.get("parent_id"), {})
+            child, meta = self.children[idx], self.meta[idx]
+            passage = self._rt.clean_text(child.get("text", ""))
             results.append({
                 "score": round(float(score), 4),
                 "score_type": "MedCPT cross-encoder" if use_reranker else "RRF",
                 "source": child.get("source", "Medical Reference"),
-                "chapter": re.sub(r"[*#]", "", child.get("chapter", "") or "").strip(),
-                "section_title": child.get("section_title") or "",
+                "book": meta["book"],
+                "chapter": meta["chapter"],
+                "section_title": meta["section"],
                 "page_number": int(child.get("page_number") or 0),
                 "type": child.get("type", "guideline"),
-                "matched_snippet": child.get("text", ""),
-                "context_text": parent.get("text", child.get("text", "")),
+                "excerpt": self.key_excerpt(query, passage) if use_reranker else passage[:500],
+                "passage": passage,
+                "matched_snippet": passage,
+                # wider context = this passage and its neighbours in the same book
+                # (the stored parent_id links point to text from other chapters)
+                "context_text": self.neighbour_context(idx),
             })
         return results
+
+    def neighbour_context(self, idx: int) -> str:
+        src = self.children[idx].get("source")
+        parts = [self.children[j]["text"] for j in (idx - 1, idx, idx + 1)
+                 if 0 <= j < len(self.children) and self.children[j].get("source") == src]
+        return self._rt.clean_text("\n".join(parts))
+
+    def key_excerpt(self, query: str, passage: str, k: int = 3) -> str:
+        """The sentences or table rows most relevant to the patient, scored by the MedCPT cross-encoder."""
+        us = self._rt.units(passage)[:40]
+        if len(us) <= k:
+            return " … ".join(us) or passage[:500]
+        self._load_reranker()
+        torch = self._torch
+        with torch.no_grad():
+            enc = self.ce_tok([[query, u] for u in us], truncation=True, padding=True, max_length=256,
+                              return_tensors="pt").to(self.device)
+            scores = self.ce_model(**enc).logits.squeeze(dim=1).float().cpu().tolist()
+        return self._rt.excerpt([(i, u, sc) for i, (u, sc) in enumerate(zip(us, scores))], k=k)
 
 
 @lru_cache(maxsize=1)
@@ -810,6 +837,9 @@ def get_pipeline(load_llm: bool = True):
     return pipe
 
 
+_last_rag = contextvars.ContextVar("cdss_last_rag", default=None)
+
+
 class DirectRAG:
     """Same interface as Phase 8's RAGRetrievalValidator, but calls the search engine in-process."""
 
@@ -822,6 +852,7 @@ class DirectRAG:
             return []
         for h in hits:
             h["search_query"] = q
+        _last_rag.set((_last_rag.get() or []) + hits)
         return hits
 
 
@@ -849,4 +880,7 @@ def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = T
     result["llm_details"] = {k: llm.get(k) for k in ("esi_probabilities", "esi_stated_in_reasoning", "llm_input")}
     _last_llm.set(None)
     result["rag_search_query"] = make_search_query(narrative[:200])
+    result["rag_passages"] = [{k: h.get(k) for k in ("book", "chapter", "section_title", "page_number", "score",
+                                                     "excerpt", "passage", "source")} for h in (_last_rag.get() or [])]
+    _last_rag.set(None)
     return result
