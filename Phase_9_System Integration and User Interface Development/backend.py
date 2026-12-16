@@ -677,10 +677,19 @@ def vitals_sentence(p: Dict[str, Any]) -> str:
     return s
 
 
+_VITALS_MENTION = re.compile(r"\b(BP|blood pressure|HR|heart rate|RR|respiratory rate|SpO2|O2 sat|vital signs)\b",
+                             re.IGNORECASE)
+
+
+def narrative_has_vitals(narrative: str) -> bool:
+    """True when the narrative already reports vitals (e.g. 'Initial vital signs were BP 166/72, HR 68...')."""
+    return len(set(m.lower() for m in _VITALS_MENTION.findall(narrative or ""))) >= 2
+
+
 def _llm_triage_with_vitals(narrative: str) -> Dict[str, Any]:
     p = _current_patient.get()
     text = narrative
-    if LLM_SEES_VITALS and p:
+    if LLM_SEES_VITALS and p and not narrative_has_vitals(narrative):
         vs = vitals_sentence(p)
         if vs:
             text = f"{narrative.rstrip()} {vs}"
