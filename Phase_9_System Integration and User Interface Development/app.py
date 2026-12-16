@@ -16,6 +16,11 @@ import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backend  # noqa: E402
+sys.path.insert(0, os.path.join(backend.PROJECT_ROOT, "Phase_11_Deployment_Monitoring_and_Continuous_Learning"))
+try:
+    import monitoring  # Phase 11: request log, feedback, drift
+except Exception:      # the UI still works without monitoring
+    monitoring = None
 
 st.set_page_config(page_title="AI Emergency Triage CDSS", page_icon="🏥", layout="wide")
 
@@ -175,7 +180,13 @@ if submitted:
         patient = {"patient_id": st.session_state["f_patient_id"] or f"PT-{time.strftime('%H%M%S')}",
                    **{k: st.session_state[f"f_{k}"] for k in FIELDS if k != "narrative"}}
         with st.spinner("Running XGBoost, Qwen2.5-3B, guideline search and safety checks..."):
-            st.session_state["result"] = (patient, backend.evaluate_patient(patient, narrative, load_llm=USE_LLM))
+            res = backend.evaluate_patient(patient, narrative, load_llm=USE_LLM)
+            try:
+                res["request_id"] = monitoring.log_request(patient, narrative, res) if monitoring else None
+            except Exception as e:
+                res["request_id"] = None
+                st.caption(f"Monitoring log unavailable: {e}")
+            st.session_state["result"] = (patient, res)
 
 # ---- results ----------------------------------------------------------------------------------
 if "result" in st.session_state:
@@ -274,6 +285,18 @@ if "result" in st.session_state:
                     st.markdown(("- " + line) if " — " in line else line)
         st.caption(f"Grounding (share of the reasoning supported by these passages): "
                    f"{safety['faithfulness_score']:.0%} · LLM safety check: {safety['llm_guardrail_status']}")
+
+    if monitoring and result.get("request_id"):
+        st.subheader("Clinician feedback")
+        with st.form("feedback_form"):
+            f1, f2, f3 = st.columns([1.2, 1, 2])
+            verdict = f1.radio("Is the final ESI correct?", ["Accept", "Correct it"], horizontal=True)
+            corr = f2.selectbox("Correct ESI", [1, 2, 3, 4, 5], index=final - 1)
+            note = f3.text_input("Comment (optional)")
+            if st.form_submit_button("Save feedback"):
+                monitoring.log_feedback(result["request_id"], None if verdict == "Accept" else corr,
+                                        verdict == "Accept", note)
+                st.success("Feedback saved. Corrections are used for retraining only after the safety gate.")
 
     with st.expander("Full JSON response"):
         st.json(result)
