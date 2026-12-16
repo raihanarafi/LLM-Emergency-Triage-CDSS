@@ -53,7 +53,7 @@ def build_metadata(children: List[Dict]) -> List[Dict[str, str]]:
     meta, cur = [], {}
     for c in children:
         src, text = c.get("source", ""), c.get("text", "")
-        state = cur.setdefault(src, {"chapter": "", "section": ""})
+        state = cur.setdefault(src, {"chapter": "", "section": "", "table": ""})
         chapter_here = None
         if src == "Tintinalli_Manual":
             for pat in (_TINT_OPENING, _TINT_RUNNING, _TINT_PLAIN):
@@ -68,7 +68,7 @@ def build_metadata(children: List[Dict]) -> List[Dict[str, str]]:
                     chapter_here = _tidy(m.group(1))
                     break
         if chapter_here and chapter_here != state["chapter"]:
-            state["chapter"], state["section"] = chapter_here, ""
+            state["chapter"], state["section"], state["table"] = chapter_here, "", ""
 
         # section: a table title or heading at the start of the chunk, else the last heading before it
         head = _RUNNING_LINE.sub("", text).lstrip()[:400]          # drop page headers before looking
@@ -76,6 +76,9 @@ def build_metadata(children: List[Dict]) -> List[Dict[str, str]]:
         t = _TABLE_TITLE.match(head.lstrip("| #*"))
         if t:
             section_here = f"{t.group(1).title()}: {_tidy(t.group(2)).lstrip('. ')}"
+            state["table"] = section_here
+        elif head.startswith("|") and state.get("table"):
+            section_here = state["table"]                    # this chunk continues the previous table
         else:
             for m in _HEADING.finditer(head):
                 h = _tidy(m.group(1) or m.group(2) or "")
@@ -87,8 +90,12 @@ def build_metadata(children: List[Dict]) -> List[Dict[str, str]]:
         # carry the last heading inside this chunk forward to the next one
         last = [(_tidy(m.group(1) or m.group(2) or "")) for m in _HEADING.finditer(text)]
         last = [h for h in last if h and not _is_running_or_toc(h) and len(h) <= 90 and not h.isdigit()]
-        if last:
+        if text.rstrip().endswith("|") and state.get("table"):
+            state["section"] = state["table"]
+        elif last:
             state["section"] = smart_title(last[-1]) if last[-1].isupper() else last[-1]
+        if not text.rstrip().endswith("|"):
+            state["table"] = ""
     return meta
 
 

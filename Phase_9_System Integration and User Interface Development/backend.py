@@ -30,6 +30,7 @@ import sys
 import json
 import time
 import hashlib
+import contextvars
 import logging
 import threading
 from functools import lru_cache
@@ -366,7 +367,8 @@ _LLM_READY = False                      # set once the LLM has loaded
 _QUERY_SUFFIX = " emergency evaluation and management"
 REWRITE_SYSTEM = ("You write search queries for an emergency medicine textbook. Given a patient narrative, "
                   "reply with ONE search query of 8-15 words that names the most likely diagnosis or problem "
-                  "and the key findings. No sentences, no patient age, no punctuation at the end.")
+                  "and the key findings, including clues from the history. Do not copy the narrative, do not "
+                  "repeat words, no patient age, no punctuation at the end.")
 
 
 def _first_sentence_query(text: str) -> str:
@@ -374,24 +376,59 @@ def _first_sentence_query(text: str) -> str:
     return " ".join(first.split()[:25])
 
 
+_current_narrative = contextvars.ContextVar("cdss_current_narrative", default=None)
+REWRITE_EXAMPLES = [
+    ("79-year-old man on warfarin had an unwitnessed fall and hit his head. Now confused and vomiting.",
+     "head injury on anticoagulation with new confusion and vomiting, intracranial haemorrhage"),
+    ("31-year-old woman ate peanuts 20 minutes ago, lip swelling, urticaria, stridor and hypotension.",
+     "anaphylaxis after food allergen with stridor, urticaria and hypotension"),
+]
+
+
 def make_search_query(narrative: str) -> str:
-    """Strip the Tintinalli suffix so both RAG calls for one patient share one cached rewrite."""
-    return _rewrite_query(narrative.replace(_QUERY_SUFFIX, "").strip()[:200])
+    """
+    Phase 8 passes only the first 200 characters of the narrative; when the full narrative of the
+    patient being evaluated is known, it is used instead, so late clues (e.g. heavy menstrual
+    periods) reach the query. Both RAG calls for one patient share one cached rewrite.
+    """
+    text = narrative.replace(_QUERY_SUFFIX, "").strip()
+    full = _current_narrative.get()
+    if full and full.strip().startswith(text[:150]):
+        text = full.strip()
+    return _rewrite_query(text[:1200])
+
+
+def clean_query(q: str, max_words: int = 18) -> str:
+    """First line only, no label or quotes, repetition cut, length capped."""
+    q = q.strip().splitlines()[0] if q.strip() else ""
+    q = re.sub(r"^(search query|query)\s*:\s*", "", q, flags=re.I).strip(' "\'.')
+    words = q.split()
+    seen = set()
+    for i in range(len(words) - 3):                       # cut at the first repeated 4-word phrase
+        gram = " ".join(w.lower() for w in words[i:i + 4])
+        if gram in seen:
+            words = words[:i]
+            break
+        seen.add(gram)
+    return " ".join(words[:max_words]).rstrip(",;")
 
 
 @lru_cache(maxsize=512)
 def _rewrite_query(text: str) -> str:
     """
     The MedCPT encoders were trained on short queries, so a long narrative retrieves poorly.
-    With the LLM loaded, Qwen rewrites the narrative into a short clinical query; otherwise
-    the first sentence is used.
+    With the LLM loaded, Qwen rewrites the narrative into a short clinical query (two worked
+    examples guide it); otherwise the first sentence is used.
     """
     if not _LLM_READY:
         return _first_sentence_query(text)
     try:
-        out = _generate(_chat(REWRITE_SYSTEM, text) + "Search query:", 32)
-        q = out.strip().splitlines()[0].strip(' "\'.') if out.strip() else ""
-        return q if 3 <= len(q.split()) <= 30 else _first_sentence_query(text)
+        prompt = f"<|im_start|>system\n{REWRITE_SYSTEM}<|im_end|>\n"
+        for u, a in REWRITE_EXAMPLES:
+            prompt += f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{a}<|im_end|>\n"
+        prompt += f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+        q = clean_query(_generate(prompt, 40))
+        return q if 3 <= len(q.split()) else _first_sentence_query(text)
     except Exception as e:
         log.error("Query rewriting failed, using first sentence: %s", e)
         return _first_sentence_query(text)
@@ -870,6 +907,7 @@ def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = T
     }
     t0 = time.time()
     token = _current_patient.set(patient)          # lets the LLM triage step see this patient's vitals
+    ntoken = _current_narrative.set(narrative)     # lets retrieval see the full narrative
     try:
         result = get_pipeline(load_llm).evaluate_from_raw(patient.get("patient_id", "UNKNOWN"), raw, narrative)
     finally:
@@ -880,6 +918,7 @@ def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = T
     result["llm_details"] = {k: llm.get(k) for k in ("esi_probabilities", "esi_stated_in_reasoning", "llm_input")}
     _last_llm.set(None)
     result["rag_search_query"] = make_search_query(narrative[:200])
+    _current_narrative.reset(ntoken)
     result["rag_passages"] = [{k: h.get(k) for k in ("book", "chapter", "section_title", "page_number", "score",
                                                      "excerpt", "passage", "source")} for h in (_last_rag.get() or [])]
     _last_rag.set(None)
