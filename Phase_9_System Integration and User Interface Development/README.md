@@ -61,4 +61,11 @@ streamlit run "Phase_9_System Integration and User Interface Development/app.py"
 | + | RAG scores were a constant 0.95 | Real reciprocal-rank-fusion scores |
 | + | Qwen saw only the narrative, never the vital signs | A vitals sentence in the MIETIC style is added to Qwen's triage input (RQ II: narrative + vitals). `CDSS_LLM_SEES_VITALS=0` switches it off for the narrative-only ablation |
 
-Retrieval uses hybrid search with reciprocal rank fusion. The BGE re-ranker described in the Phase 7 design is not part of this version.
+## Guideline retrieval (RAG)
+1. **Query rewriting:** Qwen turns the narrative into a short clinical search query (MedCPT was trained on short queries; long narratives retrieved generic pages). Without the LLM, the first sentence is used.
+2. **Hybrid search within each source:** MedCPT dense search and BM25, fused with reciprocal rank fusion. Reference lists and very short fragments are excluded.
+3. **Re-ranking:** the MedCPT cross-encoder reads query and passage together and orders the top 20 by clinical relevance. It replaces the BGE re-ranker named in the Phase 7 design.
+4. The pipeline calls the search engine directly. The old HTTP call had a 5-second timeout that silently returned no citations.
+
+## User interface
+Sidebar case loader (blank patient, two demo cases, 36 expert-confirmed MIETIC cases with the expert ESI shown for comparison); vitals can be left empty; colour-coded final ESI with its meaning; both models side by side with an explanation when they disagree; Qwen's probability for each ESI level; SHAP in real units; the search query and relevance-ranked guideline passages.

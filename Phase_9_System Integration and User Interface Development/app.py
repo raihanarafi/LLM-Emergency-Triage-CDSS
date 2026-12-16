@@ -1,27 +1,105 @@
 """
 app.py - Phase 9 Streamlit UI for the LLM Emergency Triage CDSS.
 
-All model logic lives in backend.py, so this file is only the interface.
+All model logic lives in backend.py; this file is only the interface.
 Run on Colab with colab_launcher.ipynb, or locally with:
     PROJECT_ROOT=/path/to/repo streamlit run app.py
 """
 
 import os
+import re
 import sys
+import time
 
+import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backend  # noqa: E402
 
 st.set_page_config(page_title="AI Emergency Triage CDSS", page_icon="🏥", layout="wide")
-st.title("🏥 AI-Powered Emergency Department Triage & CDSS")
-st.caption("Clinical decision support with explainability, safety guardrails and RAG grounding. "
-           "Research prototype - not for clinical use. All outputs require clinician review.")
 
-# ---- startup checks (shown, not hidden) --------------------------------------
 USE_LLM = os.environ.get("CDSS_USE_LLM", "1") == "1"
 
+ESI_MEANING = {
+    1: ("Immediate life-saving intervention needed", "#b42318"),
+    2: ("High risk, confused/lethargic, or severe pain/distress", "#c4320a"),
+    3: ("Stable, needs two or more resources", "#b54708"),
+    4: ("Stable, needs one resource", "#027a48"),
+    5: ("Stable, needs no resources", "#175cd3"),
+}
+FEATURE_LABELS = {  # SHAP feature -> (label, patient key, unit)
+    "age": ("Age", "age", "years"), "temperature": ("Temperature", "temp", "°C"),
+    "heartrate": ("Heart rate", "hr", "bpm"), "resprate": ("Respiratory rate", "rr", "/min"),
+    "o2sat": ("SpO2", "spo2", "%"), "sbp": ("Systolic BP", "sbp", "mmHg"), "dbp": ("Diastolic BP", "dbp", "mmHg"),
+    "pain": ("Pain score", "pain", "/10"), "gender_M": ("Gender", "gender", ""),
+    "arrival_transport_WALK IN": ("Arrival", "arrival_transport", ""),
+    "arrival_transport_UNKNOWN": ("Arrival", "arrival_transport", ""),
+}
+
+# ---- example cases -------------------------------------------------------------------------
+DEMO_CASES = {
+    "Demo: peanut anaphylaxis": dict(
+        age=31, gender="Female", arrival_transport="WALK IN", hr=135, sbp=82, dbp=48, spo2=89, rr=32, temp=36.9,
+        pain=None, narrative="31-year-old female ate food containing peanuts 20 minutes ago. Immediate lip swelling, "
+                             "widespread urticaria, stridor and a severe sensation of throat closing. Distressed and "
+                             "hypotensive.", expert_esi=None),
+    "Demo: ankle sprain (Test Case 1)": dict(
+        age=24, gender="Male", arrival_transport="WALK IN", hr=72, sbp=118, dbp=76, spo2=99, rr=14, temp=36.6,
+        pain=5, narrative="24-year-old male twisted his right ankle playing football 2 hours ago. Swelling over the "
+                          "lateral malleolus, able to bear weight with pain. No other injuries.", expert_esi=4),
+}
+
+
+@st.cache_data
+def mietic_cases() -> dict:
+    """Expert-confirmed MIETIC cases (label kept by the 3-expert panel), with temperatures in °C."""
+    path = os.path.join(backend.PHASE1_DATA_DIR, "MIETIC-validate-samples.csv")
+    v = pd.read_csv(path, encoding="utf-8-sig")
+    out = {}
+    num = lambda x: None if pd.isna(pd.to_numeric(x, errors="coerce")) else float(pd.to_numeric(x, errors="coerce"))
+    for i, r in v.iterrows():
+        if str(r["Final Decision"]).strip().upper() != "RETAIN":
+            continue
+        t = num(r["temperature"])
+        out[f"MIETIC-{i:02d} · expert ESI {int(r['acuity'])} · {str(r['chiefcomplaint'])[:40]}"] = dict(
+            age=num(r["age"]), gender="Male" if str(r["gender"]).upper().startswith("M") else "Female",
+            arrival_transport=str(r["arrival_transport"]).upper(), hr=num(r["heartrate"]), sbp=num(r["sbp"]),
+            dbp=num(r["dbp"]), spo2=num(r["o2sat"]), rr=num(r["resprate"]),
+            temp=None if t is None else round(backend.f_to_c(t), 1), pain=num(r["pain"]),
+            narrative=str(r["tiragecase"]), expert_esi=int(r["acuity"]))
+    return out
+
+
+FIELDS = ["age", "gender", "arrival_transport", "hr", "sbp", "dbp", "spo2", "rr", "temp", "pain", "narrative"]
+
+
+def load_case(case: dict, case_name: str):
+    for k in FIELDS:
+        st.session_state[f"f_{k}"] = case.get(k)
+    if case.get("age") is not None:
+        st.session_state["f_age"] = int(case["age"])
+    st.session_state["f_patient_id"] = case_name.split(" · ")[0] if case_name.startswith("MIETIC") else \
+        "DEMO-" + re.sub(r"\W+", "-", case_name.split(":")[1].strip()).upper()[:20]
+    st.session_state["expert_esi"] = case.get("expert_esi")
+    st.session_state.pop("result", None)
+
+
+def clear_form():
+    for k in FIELDS:
+        st.session_state[f"f_{k}"] = None
+    st.session_state["f_gender"] = "Female"
+    st.session_state["f_arrival_transport"] = "WALK IN"
+    st.session_state["f_narrative"] = ""
+    st.session_state["f_patient_id"] = f"PT-{time.strftime('%Y%m%d-%H%M%S')}"
+    st.session_state["expert_esi"] = None
+    st.session_state.pop("result", None)
+
+
+if "f_patient_id" not in st.session_state:
+    clear_form()
+
+# ---- startup checks ----------------------------------------------------------------------------
 paths = backend.check_paths()
 if not all(ok for name, ok in paths.items() if USE_LLM or "LoRA" not in name):
     st.error(f"Missing files under PROJECT_ROOT = `{backend.PROJECT_ROOT}`")
@@ -29,7 +107,8 @@ if not all(ok for name, ok in paths.items() if USE_LLM or "LoRA" not in name):
     st.stop()
 
 
-@st.cache_resource(show_spinner="Loading XGBoost, MedCPT RAG index, Qwen2.5-3B and guardrails (first run takes a few minutes)...")
+@st.cache_resource(show_spinner="Loading XGBoost, MedCPT search index, Qwen2.5-3B and guardrails "
+                                "(first start takes a few minutes)...")
 def load_system(use_llm: bool):
     return backend.get_pipeline(load_llm=use_llm)
 
@@ -40,105 +119,159 @@ except Exception as e:
     st.error(f"System failed to load: {e}")
     st.stop()
 
-device = backend._device().upper()
-mode = "Full pipeline (XGBoost + Qwen2.5-3B + RAG + guardrails)" if USE_LLM else "CPU test mode (LLM disabled)"
-st.success(f"System ready - device `{device}` - {mode}")
-st.divider()
+# ---- sidebar: case loader ---------------------------------------------------------------------
+with st.sidebar:
+    st.header("Patient cases")
+    options = ["— New patient —"] + list(DEMO_CASES) + list(mietic_cases())
+    choice = st.selectbox("Load a case", options, help="MIETIC cases are real de-identified ED cases whose ESI "
+                                                       "label was confirmed by a 3-expert panel.")
+    c1, c2 = st.columns(2)
+    if c1.button("Load", use_container_width=True, disabled=choice == options[0]):
+        load_case({**DEMO_CASES, **mietic_cases()}[choice], choice)
+        st.rerun()
+    if c2.button("Clear form", use_container_width=True):
+        clear_form()
+        st.rerun()
+    st.divider()
+    st.caption(f"Device: `{backend._device().upper()}`")
+    st.caption("Mode: full pipeline (XGBoost + Qwen2.5-3B + RAG + guardrails)" if USE_LLM
+               else "Mode: CPU test (LLM disabled)")
+    st.caption("Research prototype for decision support only. Every output needs clinician review.")
 
-# ---- inputs ------------------------------------------------------------------
-col_in1, col_in2 = st.columns(2)
-with col_in1:
-    st.subheader("📋 Patient Demographics & Vitals")
-    patient_id = st.text_input("Patient ID", value="TEST-06-ANAPHYLAXIS")
-    age = st.number_input("Age", min_value=0, max_value=120, value=31)
-    gender = st.selectbox("Gender", ["Female", "Male", "Other"])
-    arrival = st.selectbox("Arrival transport", ["WALK IN", "AMBULANCE", "UNKNOWN", "OTHER"])
-    hr = st.number_input("Heart Rate (bpm)", min_value=20, max_value=250, value=135)
-    sbp = st.number_input("Systolic BP (mmHg)", min_value=40, max_value=300, value=82)
-with col_in2:
-    dbp = st.number_input("Diastolic BP (mmHg)", min_value=20, max_value=200, value=48)
-    spo2 = st.number_input("SpO2 (%)", min_value=50, max_value=100, value=89)
-    rr = st.number_input("Respiratory Rate", min_value=4, max_value=70, value=32)
-    temp = st.number_input("Temperature (°C)", min_value=30.0, max_value=43.0, value=36.9, step=0.1)
-    pain = st.slider("Pain Score (0-10)", 0, 10, 0)
+# ---- header + form ----------------------------------------------------------------------------
+st.title("🏥 AI Emergency Triage & Clinical Decision Support")
+st.caption("Enter a patient, or load one from the sidebar. Leave a vital sign empty if it was not recorded.")
 
-st.subheader("🗣️ Clinical Narrative / Chief Complaint")
-narrative = st.text_area(
-    "Enter Clinical Narrative", height=100,
-    value=("31yo female ingested food containing peanuts 20 mins ago. Developed immediate lip swelling, "
-           "widespread urticaria, stridor, and severe sensation of throat closing. Distressed and hypotensive."))
+with st.form("patient_form"):
+    st.subheader("Patient")
+    a, b, c, d = st.columns([1.4, 0.8, 1, 1.2])
+    a.text_input("Patient ID", key="f_patient_id", help="Any identifier; a new one is generated for each new patient.")
+    b.number_input("Age (years)", min_value=0, max_value=120, step=1, key="f_age", placeholder="e.g. 45")
+    c.selectbox("Gender", ["Female", "Male"], key="f_gender")
+    d.selectbox("Arrival", ["WALK IN", "AMBULANCE", "UNKNOWN", "OTHER"], key="f_arrival_transport")
 
-run = st.button("🚨 Run Clinical Triage Evaluation", type="primary", use_container_width=True)
-st.divider()
+    st.subheader("Vital signs at triage")
+    v = st.columns(4)
+    v[0].number_input("Heart rate (bpm)", min_value=20.0, max_value=250.0, step=1.0, key="f_hr", placeholder="not recorded")
+    v[1].number_input("Systolic BP (mmHg)", min_value=40.0, max_value=300.0, step=1.0, key="f_sbp", placeholder="not recorded")
+    v[2].number_input("Diastolic BP (mmHg)", min_value=20.0, max_value=200.0, step=1.0, key="f_dbp", placeholder="not recorded")
+    v[3].number_input("SpO2 (%)", min_value=50.0, max_value=100.0, step=1.0, key="f_spo2", placeholder="not recorded")
+    v = st.columns(4)
+    v[0].number_input("Respiratory rate (/min)", min_value=4.0, max_value=70.0, step=1.0, key="f_rr", placeholder="not recorded")
+    v[1].number_input("Temperature (°C)", min_value=30.0, max_value=43.0, step=0.1, format="%.1f", key="f_temp", placeholder="not recorded")
+    v[2].number_input("Pain (0-10)", min_value=0.0, max_value=10.0, step=1.0, key="f_pain", placeholder="not recorded")
 
-# ---- results -----------------------------------------------------------------
-if run:
-    patient = {"patient_id": patient_id, "age": age, "gender": gender, "arrival_transport": arrival,
-               "hr": hr, "sbp": sbp, "dbp": dbp, "spo2": spo2, "rr": rr, "temp": temp, "pain": pain}
-    with st.spinner("Running XGBoost, Qwen2.5-3B, hybrid RAG and guardrails..."):
-        result = backend.evaluate_patient(patient, narrative, load_llm=USE_LLM)
+    st.subheader("Clinical narrative")
+    st.text_area("Presenting complaint, history and findings in free text", key="f_narrative", height=130,
+                 placeholder="e.g. 58-year-old man with 40 minutes of crushing central chest pain radiating to the "
+                             "left arm, sweating and nausea. History of hypertension and smoking.")
+    submitted = st.form_submit_button("🚨 Run triage evaluation", type="primary", use_container_width=True)
 
-    triage = result["triage_summary"]
-    cdss = result["clinical_decision_support"]
-    exp = result["explainability"]
-    safety = result["safety_and_guardrails"]
+if submitted:
+    narrative = (st.session_state["f_narrative"] or "").strip()
+    if len(narrative.split()) < 5:
+        st.warning("Please enter a clinical narrative of at least a few words: the language model triages from it.")
+    else:
+        patient = {"patient_id": st.session_state["f_patient_id"] or f"PT-{time.strftime('%H%M%S')}",
+                   **{k: st.session_state[f"f_{k}"] for k in FIELDS if k != "narrative"}}
+        with st.spinner("Running XGBoost, Qwen2.5-3B, guideline search and safety checks..."):
+            st.session_state["result"] = (patient, backend.evaluate_patient(patient, narrative, load_llm=USE_LLM))
 
-    st.subheader("1. Triage Summary")
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Final ESI", f"ESI {triage['predicted_esi']}")
-    c2.metric("XGBoost ESI", f"ESI {triage['ml_prediction']}", f"{triage['ml_confidence'] * 100:.0f}% conf.",
-              delta_color="off")
-    llm_esi = triage["llm_prediction"]
-    c3.metric("Qwen ESI", f"ESI {llm_esi}" if llm_esi else "n/a",
-              f"{triage['llm_confidence'] * 100:.0f}% conf." if llm_esi else None, delta_color="off")
-    c4.metric("Models agree", "YES" if triage["agreement"] else "NO")
-    c5.metric("Human review", "YES ⚠️" if triage["human_review_required"] else "NO ✅")
-    if triage["human_review_reasons"]:
-        st.caption("Review reasons: " + "; ".join(triage["human_review_reasons"]))
+# ---- results ----------------------------------------------------------------------------------
+if "result" in st.session_state:
+    patient, result = st.session_state["result"]
+    tri, cdss = result["triage_summary"], result["clinical_decision_support"]
+    exp, safety = result["explainability"], result["safety_and_guardrails"]
+    llm_info = result.get("llm_details") or {}
+    final = tri["predicted_esi"]
+    meaning, colour = ESI_MEANING[final]
+    expert = st.session_state.get("expert_esi")
 
-    if safety.get("vitals_override_triggered"):
-        st.error("🚨 Critical vitals guardrail triggered")
-        for w in safety.get("vitals_warnings", []):
-            st.warning(w)
+    st.divider()
+    st.subheader(f"Result for {result['patient_id']}")
+    left, right = st.columns([1.1, 2])
+    with left:
+        st.markdown(f"""<div style="border-left:8px solid {colour};padding:12px 18px;border-radius:6px;
+                    background:rgba(0,0,0,0.03)"><div style="font-size:0.9rem;opacity:0.7">Final triage level</div>
+                    <div style="font-size:2.6rem;font-weight:700;color:{colour};line-height:1.1">ESI {final}</div>
+                    <div style="font-size:0.95rem">{meaning}</div></div>""", unsafe_allow_html=True)
+        if expert:
+            match = "matches" if expert == final else ("is MORE urgent than" if final < expert else "is LESS urgent than")
+            st.caption(f"Expert-confirmed ESI for this case: **ESI {expert}**. The system {match} the expert.")
+        st.caption(f"Latency: {result['latency_seconds']} s")
+    with right:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("XGBoost (vitals only)", f"ESI {tri['ml_prediction']}", f"{tri['ml_confidence']:.0%} probability",
+                  delta_color="off")
+        q = tri["llm_prediction"]
+        m2.metric("Qwen (narrative + vitals)", f"ESI {q}" if q else "n/a",
+                  f"{tri['llm_confidence']:.0%} probability" if q else None, delta_color="off")
+        m3.metric("Human review", "Required" if tri["human_review_required"] else "Not flagged")
+        probs = llm_info.get("esi_probabilities")
+        if probs:
+            st.caption("Qwen's probability for each ESI level")
+            st.bar_chart(pd.DataFrame({"probability": [probs[str(k)] for k in range(1, 6)]},
+                                      index=[f"ESI {k}" for k in range(1, 6)]), height=150, color="#257de0")
+        if q and q != tri["ml_prediction"]:
+            st.info(f"**Why the models differ:** XGBoost sees only vital signs, age, gender and arrival mode, and "
+                    f"was trained on 50 cases. Qwen reads the full narrative. The system takes the **more urgent** "
+                    f"level (ESI {final}) and asks for human review.")
+    if tri["human_review_reasons"]:
+        st.caption("Review reasons: " + "; ".join(tri["human_review_reasons"]))
 
-    st.subheader("2. Clinical Decision Support")
-    d1, d2 = st.columns(2)
-    with d1:
-        st.write(f"**Risk level:** `{cdss['risk_level']}`")
-        st.write("**Possible conditions:**")
-        for c in cdss["possible_conditions"]:
-            st.markdown(f"- {c}")
-        st.write("**Recommended tests:**")
-        for t in cdss["recommended_tests"]:
-            st.markdown(f"- {t}")
-    with d2:
-        st.write("**Treatment considerations:**")
-        for t in cdss["treatment_considerations"]:
-            st.markdown(f"- {t}")
-        if cdss["warnings"]:
-            st.write("**Warnings:**")
-            for w in cdss["warnings"]:
-                st.markdown(f"- ⚠️ {w}")
+    if safety.get("vitals_warnings"):
+        with st.expander(f"🚨 Vital-sign alerts ({len(safety['vitals_warnings'])})", expanded=True):
+            for w in safety["vitals_warnings"]:
+                (st.error if w.upper().startswith("CRITICAL") else st.warning)(w)
 
-    st.subheader("3. Explainability & Evidence")
-    e1, e2 = st.columns(2)
+    st.subheader("Clinical decision support")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown(f"**Risk level:** `{cdss['risk_level']}`")
+        st.markdown("**Possible conditions**")
+        for x in cdss["possible_conditions"] or ["—"]:
+            st.markdown(f"- {x}")
+    with c2:
+        st.markdown("**Recommended tests**")
+        for x in cdss["recommended_tests"] or ["None suggested"]:
+            st.markdown(f"- {x}")
+    with c3:
+        st.markdown("**Treatment considerations**")
+        for x in cdss["treatment_considerations"] or ["—"]:
+            st.markdown(f"- {x}")
+    if cdss["warnings"]:
+        st.markdown("**Warnings:** " + " · ".join(f"⚠️ {w}" for w in cdss["warnings"]))
+
+    st.subheader("Why: explanations and evidence")
+    e1, e2 = st.columns([1, 1.25])
     with e1:
-        st.write("**Top XGBoost feature impacts (SHAP):**")
+        st.markdown(f"**What drove the XGBoost result (SHAP)**: toward or away from its prediction, "
+                    f"ESI {tri['ml_prediction']}")
         for f in exp["ml_top_features"]:
-            st.write(f"`{f['feature']}` = {f['value']} → **{f['impact']}**")
-        st.write("**LLM clinical reasoning:**")
+            label, key, unit = FEATURE_LABELS.get(f["feature"], (f["feature"], None, ""))
+            val = patient.get(key) if key else f.get("value")
+            shown = "not recorded" if val is None else (f"{val:g} {unit}".strip() if isinstance(val, (int, float)) else val)
+            m = re.search(r"\(([+-][\d.]+)\)", str(f["impact"]))
+            num = float(m.group(1)) if m else 0.0
+            arrow = "toward" if num > 0 else "away from"
+            st.markdown(f"- **{label}** = {shown} → pushes **{arrow}** ESI {tri['ml_prediction']} ({num:+.2f})")
+        st.markdown("**Qwen's clinical reasoning**")
         st.info(exp["llm_reasoning"] or "—")
     with e2:
-        st.write("**Retrieved guideline passages (hybrid RAG):**")
+        st.markdown("**Guideline passages retrieved for this patient**")
+        if result.get("rag_search_query"):
+            st.caption(f"Search query written from the narrative: *{result['rag_search_query']}*")
         if not exp["rag_citations"]:
-            st.warning("No citations retrieved.")
-        for cite in exp["rag_citations"]:
-            with st.expander(f"📚 {cite['source']} — {cite.get('chapter') or 'Guideline'} (p. {cite.get('page')})"):
-                st.write(f"**Section:** {cite.get('section_title') or '—'}")
-                st.write(f"*{cite.get('snippet', '')}*")
-        st.write(f"**RAG faithfulness score:** `{safety['faithfulness_score'] * 100:.1f}%`")
-        st.write(f"**LLM guardrail check:** `{safety['llm_guardrail_status']}`")
+            st.warning("No guideline passages retrieved.")
+        for i, cite in enumerate(exp["rag_citations"], 1):
+            src = "ESI Handbook v4" if cite["source"] == "ESI_Handbook" else "Tintinalli's Manual"
+            title = cite.get("section_title") or cite.get("chapter") or "Guideline"
+            with st.expander(f"{i}. {src}, p. {cite.get('page')}: {title[:70]}"):
+                if cite.get("chapter") and cite.get("section_title"):
+                    st.caption(cite["chapter"])
+                st.write(cite.get("snippet", ""))
+        st.caption(f"Grounding (share of the reasoning supported by these passages): "
+                   f"{safety['faithfulness_score']:.0%} · LLM safety check: {safety['llm_guardrail_status']}")
 
-    st.caption(f"Latency: {result['latency_seconds']} s")
-    with st.expander("📄 Full JSON response"):
+    with st.expander("Full JSON response"):
         st.json(result)

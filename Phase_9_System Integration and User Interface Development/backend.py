@@ -66,6 +66,7 @@ PHASE7_URL = f"http://127.0.0.1:{PHASE7_PORT}"
 BASE_MODEL_ID = os.environ.get("BASE_MODEL_ID", "Qwen/Qwen2.5-3B-Instruct")
 MEDCPT_QUERY = "ncbi/MedCPT-Query-Encoder"
 MEDCPT_ARTICLE = "ncbi/MedCPT-Article-Encoder"
+MEDCPT_CROSS = "ncbi/MedCPT-Cross-Encoder"
 
 
 def check_paths() -> Dict[str, bool]:
@@ -204,6 +205,10 @@ class RAGEngine:
                          if not any(k in c.get("chapter", "").lower() for k in EXCLUDED_CHAPTER_KEYWORDS)]
         self.parent_by_id = {p["id"]: p for p in parents}
         self.texts = [c["text"] for c in self.children]
+        # skip passages that carry no clinical content: references, reading lists, very short fragments
+        junk = re.compile(r"further reading|references|bibliography|^\s*\|?\s*table of contents", re.I)
+        self.useful = np.array([len(t) >= 200 and not junk.search((c.get("chapter") or "") + " " + t[:80])
+                                for c, t in zip(self.children, self.texts)])
         log.info("RAG: %d child chunks, %d parent chunks", len(self.children), len(self.parent_by_id))
 
         self.device = _device()
@@ -248,16 +253,24 @@ class RAGEngine:
         return index
 
     # -- search -----------------------------------------------------------------
-    def dense_search(self, query: str, top_k: int = 20):
+    def _source_mask(self, source_filter: Optional[str]) -> np.ndarray:
+        if not source_filter:
+            return self.useful
+        return self.useful & np.array([c.get("source") == source_filter for c in self.children])
+
+    def dense_search(self, query: str, top_k: int = 30, source_filter: Optional[str] = None):
+        """MedCPT query encoder (trained on short queries: 64 tokens), searched within the chosen source."""
         import faiss
         q = self._embed([query], self.q_tok, self.q_enc, 64, 1)
         faiss.normalize_L2(q)
-        scores, idx = self.index.search(q, top_k)
-        return [int(i) for i in idx[0] if i >= 0]
+        scores, idx = self.index.search(q, self.index.ntotal)        # 2k vectors: exhaustive is instant
+        mask = self._source_mask(source_filter)
+        return [int(i) for i in idx[0] if i >= 0 and mask[i]][:top_k]
 
-    def bm25_search(self, query: str, top_k: int = 20):
+    def bm25_search(self, query: str, top_k: int = 30, source_filter: Optional[str] = None):
         scores = self.bm25.get_scores(re.findall(TOKEN_RE, query.lower()))
-        return [int(i) for i in np.argsort(scores)[::-1][:top_k]]
+        scores = np.where(self._source_mask(source_filter), scores, -np.inf)
+        return [int(i) for i in np.argsort(scores)[::-1][:top_k] if np.isfinite(scores[i])]
 
     @staticmethod
     def rrf(dense_ids, bm25_ids, k: int = 60):
@@ -267,22 +280,47 @@ class RAGEngine:
                 fused[idx] = fused.get(idx, 0.0) + 1.0 / (k + rank + 1)
         return sorted(fused.items(), key=lambda x: x[1], reverse=True)
 
+    def _load_reranker(self):
+        if getattr(self, "ce_model", None) is None:
+            from transformers import AutoTokenizer, AutoModelForSequenceClassification
+            self.ce_tok = AutoTokenizer.from_pretrained(MEDCPT_CROSS)
+            self.ce_model = AutoModelForSequenceClassification.from_pretrained(MEDCPT_CROSS).to(self.device).eval()
+
+    def rerank(self, query: str, ids: List[int]) -> List[tuple]:
+        """MedCPT cross-encoder: reads query and passage together and scores clinical relevance."""
+        if not ids:
+            return []
+        self._load_reranker()
+        torch = self._torch
+        pairs = [[query, self.texts[i]] for i in ids]
+        with torch.no_grad():
+            enc = self.ce_tok(pairs, truncation=True, padding=True, max_length=512,
+                              return_tensors="pt").to(self.device)
+            logits = self.ce_model(**enc).logits.squeeze(dim=1).float().cpu().numpy()
+        return sorted(zip(ids, logits.tolist()), key=lambda x: x[1], reverse=True)
+
     def hybrid_search(self, query: str, source_filter: Optional[str] = None,
-                      top_k: int = 5, candidate_pool: int = 40) -> List[Dict[str, Any]]:
-        if source_filter == "ESI_Handbook":
-            query = f"ESI triage level criteria and decision algorithm for a patient presenting with: {query}"
-        fused = self.rrf(self.dense_search(query, candidate_pool), self.bm25_search(query, candidate_pool))
-        if source_filter:
-            fused = [(i, s) for i, s in fused if self.children[i].get("source") == source_filter]
+                      top_k: int = 5, candidate_pool: int = 30, use_reranker: bool = True) -> List[Dict[str, Any]]:
+        """
+        1. dense (MedCPT) + BM25 candidates, each searched within the chosen source
+        2. reciprocal rank fusion
+        3. MedCPT cross-encoder re-ranks the top 20 by clinical relevance to the full query
+        (The old version prefixed ESI queries with a generic sentence, so the same general
+        handbook pages came back for every patient.)
+        """
+        fused = self.rrf(self.dense_search(query, candidate_pool, source_filter),
+                         self.bm25_search(query, candidate_pool, source_filter))
+        ranked = self.rerank(query, [i for i, _ in fused[:20]]) if use_reranker else fused
         results = []
-        for idx, score in fused[:top_k]:
+        for idx, score in ranked[:top_k]:
             child = self.children[idx]
             parent = self.parent_by_id.get(child.get("parent_id"), {})
             results.append({
-                "score": round(float(score), 5),          # real RRF score (was a fixed 0.95)
+                "score": round(float(score), 4),
+                "score_type": "MedCPT cross-encoder" if use_reranker else "RRF",
                 "source": child.get("source", "Medical Reference"),
-                "chapter": child.get("chapter", ""),
-                "section_title": child.get("section_title", ""),
+                "chapter": re.sub(r"[*#]", "", child.get("chapter", "") or "").strip(),
+                "section_title": child.get("section_title") or "",
                 "page_number": int(child.get("page_number") or 0),
                 "type": child.get("type", "guideline"),
                 "matched_snippet": child.get("text", ""),
@@ -294,6 +332,42 @@ class RAGEngine:
 @lru_cache(maxsize=1)
 def get_rag_engine() -> RAGEngine:
     return RAGEngine()
+
+
+# -- query rewriting: narrative -> short clinical search query ------------------------------
+_LLM_READY = False                      # set once the LLM has loaded
+_QUERY_SUFFIX = " emergency evaluation and management"
+REWRITE_SYSTEM = ("You write search queries for an emergency medicine textbook. Given a patient narrative, "
+                  "reply with ONE search query of 8-15 words that names the most likely diagnosis or problem "
+                  "and the key findings. No sentences, no patient age, no punctuation at the end.")
+
+
+def _first_sentence_query(text: str) -> str:
+    first = re.split(r"(?<=[.!?])\s", text.strip(), maxsplit=1)[0]
+    return " ".join(first.split()[:25])
+
+
+def make_search_query(narrative: str) -> str:
+    """Strip the Tintinalli suffix so both RAG calls for one patient share one cached rewrite."""
+    return _rewrite_query(narrative.replace(_QUERY_SUFFIX, "").strip()[:200])
+
+
+@lru_cache(maxsize=512)
+def _rewrite_query(text: str) -> str:
+    """
+    The MedCPT encoders were trained on short queries, so a long narrative retrieves poorly.
+    With the LLM loaded, Qwen rewrites the narrative into a short clinical query; otherwise
+    the first sentence is used.
+    """
+    if not _LLM_READY:
+        return _first_sentence_query(text)
+    try:
+        out = _generate(_chat(REWRITE_SYSTEM, text) + "Search query:", 32)
+        q = out.strip().splitlines()[0].strip(' "\'.') if out.strip() else ""
+        return q if 3 <= len(q.split()) <= 30 else _first_sentence_query(text)
+    except Exception as e:
+        log.error("Query rewriting failed, using first sentence: %s", e)
+        return _first_sentence_query(text)
 
 
 # -- Phase 7 REST service (the Phase 8 validator calls it over HTTP) ----------
@@ -331,7 +405,11 @@ def start_phase7_service() -> str:
 
         @api.post("/search")
         def search(req: SearchRequest):
-            return engine.hybrid_search(req.query, source_filter=req.source_filter, top_k=req.top_k)
+            q = make_search_query(req.query)
+            hits = engine.hybrid_search(q, source_filter=req.source_filter, top_k=req.top_k)
+            for h in hits:
+                h["search_query"] = q
+            return hits
 
         t = threading.Thread(target=uvicorn.run, args=(api,),
                              kwargs={"host": "127.0.0.1", "port": PHASE7_PORT, "log_level": "error"},
@@ -350,6 +428,7 @@ def start_phase7_service() -> str:
 # =============================================================================
 @lru_cache(maxsize=1)
 def load_qwen():
+    global _LLM_READY
     import torch
     from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
     from peft import PeftModel
@@ -359,7 +438,8 @@ def load_qwen():
         # code-path testing only (e.g. Qwen/Qwen2.5-0.5B-Instruct on CPU); never used for results
         log.warning("CDSS_TEST_MODEL=%s: running a small base model WITHOUT the LoRA adapter", test_model)
         tok = AutoTokenizer.from_pretrained(test_model)
-        model = AutoModelForCausalLM.from_pretrained(test_model, torch_dtype=torch.float32).eval()
+        model = AutoModelForCausalLM.from_pretrained(test_model, dtype=torch.float32).eval()
+        _LLM_READY = True
         return tok, model
 
     if not torch.cuda.is_available():
@@ -375,6 +455,7 @@ def load_qwen():
     model = PeftModel.from_pretrained(model, QWEN_LORA_PATH)
     log.info("Loaded LoRA adapter from %s", QWEN_LORA_PATH)
     model.eval()
+    _LLM_READY = True
     return tok, model
 
 
@@ -519,7 +600,8 @@ def llm_predict_triage(narrative: str) -> Dict[str, Any]:
 CDSS_SYSTEM = """You are an Emergency Medicine Clinical Decision Support System (CDSS).
 Use ONLY the retrieved guideline passages and the patient data. ESI meaning: 1 = immediate
 life-saving intervention, 2 = high risk, 3 = two or more resources, 4 = one resource, 5 = none.
-Answer with ONE JSON object and nothing else:
+recommended_tests must list 2-5 specific investigations (for example ECG, troponin, CT head, X-ray),
+or "No investigations required" when none are indicated. Answer with ONE JSON object and nothing else:
 {"possible_conditions": [...], "recommended_tests": [...], "treatment_considerations": [...],
  "clinical_reasoning": "<two or three sentences that name the guideline source and page>"}
 
@@ -608,7 +690,7 @@ def llm_generate_cdss(clinical_input: Dict[str, Any]) -> Dict[str, Any]:
     # retrieve guideline passages for the prompt (direct call, no HTTP needed)
     context = ""
     try:
-        hits = get_rag_engine().hybrid_search(f"{symptoms[:200]} emergency evaluation and management",
+        hits = get_rag_engine().hybrid_search(make_search_query(symptoms[:400]),
                                               source_filter="Tintinalli_Manual", top_k=3)
         context = "\n\n".join(f"[{h['source']}, p.{h['page_number']}] {h['matched_snippet']}" for h in hits)
     except Exception as e:
@@ -641,6 +723,7 @@ def llm_generate_cdss(clinical_input: Dict[str, Any]) -> Dict[str, Any]:
 # ---- vitals for the LLM (RQ II: narrative + structured vitals) -----------------------------
 import contextvars
 _current_patient = contextvars.ContextVar("cdss_current_patient", default=None)
+_last_llm = contextvars.ContextVar("cdss_last_llm", default=None)
 LLM_SEES_VITALS = os.environ.get("CDSS_LLM_SEES_VITALS", "1") == "1"   # set "0" for the narrative-only ablation
 
 
@@ -694,8 +777,8 @@ def _llm_triage_with_vitals(narrative: str) -> Dict[str, Any]:
         if vs:
             text = f"{narrative.rstrip()} {vs}"
     out = llm_predict_triage(text)
-    log.info("LLM triage input: %s", text[-220:])
     out["llm_input"] = text
+    _last_llm.set(out)
     return out
 
 
@@ -720,9 +803,26 @@ def get_pipeline(load_llm: bool = True):
                                        "reason": "LLM disabled (CPU test mode)"}
         cdss_fn = lambda ci: merge_cdss({"risk_level": "Unknown", "valid": False}, rule_based_cdss(ci))
 
-    return Phase8Pipeline(ml_model_path=PHASE8_MODEL_PATH, predict_triage_llm=triage_fn,
+    pipe = Phase8Pipeline(ml_model_path=PHASE8_MODEL_PATH, predict_triage_llm=triage_fn,
                           generate_cdss_llm=cdss_fn, phase7_url=url,
                           scaler_params=load_scaler_params("C"))
+    pipe.rag = DirectRAG()        # no HTTP round trip, so no 5-second timeout that silently drops citations
+    return pipe
+
+
+class DirectRAG:
+    """Same interface as Phase 8's RAGRetrievalValidator, but calls the search engine in-process."""
+
+    def query_phase7_api(self, query: str, source_filter: Optional[str] = None, top_k: int = 3):
+        q = make_search_query(query)
+        try:
+            hits = get_rag_engine().hybrid_search(q, source_filter=source_filter, top_k=top_k)
+        except Exception as e:
+            log.error("RAG search failed for %r: %s", q, e)
+            return []
+        for h in hits:
+            h["search_query"] = q
+        return hits
 
 
 def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = True) -> Dict[str, Any]:
@@ -744,4 +844,9 @@ def evaluate_patient(patient: Dict[str, Any], narrative: str, load_llm: bool = T
     finally:
         _current_patient.reset(token)
     result["latency_seconds"] = round(time.time() - t0, 2)
+    # extra detail for the UI and Phase 10: Qwen's ESI probabilities and the RAG search query
+    llm = _last_llm.get() or {}
+    result["llm_details"] = {k: llm.get(k) for k in ("esi_probabilities", "esi_stated_in_reasoning", "llm_input")}
+    _last_llm.set(None)
+    result["rag_search_query"] = make_search_query(narrative[:200])
     return result
