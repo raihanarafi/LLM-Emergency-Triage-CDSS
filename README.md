@@ -1,5 +1,8 @@
 # Large Language Models for Emergency Triage and Clinical Decision Support
 
+> **Working version: branch `colab-support`.** The code on `main` does not run end to end: guideline search, the fine-tuned model and the confidence values failed silently. [FIXES.md](FIXES.md) lists each defect with its file and line on `main`, the fix and the commit. This branch also adds the Phase 10 evaluation and the Phase 11 deployment and monitoring.
+
+
 ## Project Overview
 
 The objective of this project is to design and develop an Artificial Intelligence (AI)-powered Clinical Decision Support System (CDSS) using Large Language Models (LLMs) to assist healthcare professionals in emergency departments with patient triage, risk assessment, diagnosis support, and treatment recommendations. The system aims to improve the efficiency, accuracy, and consistency of emergency care by analyzing patient symptoms, medical history, laboratory reports, vital signs, and clinical guidelines to provide evidence-based recommendations in real time.
