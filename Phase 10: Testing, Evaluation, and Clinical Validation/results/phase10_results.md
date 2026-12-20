@@ -1,3 +1,5 @@
+> **Correction (NEWS2 rows).** This file is the raw output of the Kaggle run. In it, the NEWS2 baseline wrongly gave ESI 4 to the 11 patients without vital signs. The corrected NEWS2 results, where those patients get no prediction, are in `fixed_table_EXPERT36.csv` and `fixed_table_ALL50.csv` and are the ones reported in the thesis. All other rows are unaffected.
+
 # Phase 10 results
 
 ## Triage, expert-confirmed cases
