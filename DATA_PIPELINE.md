@@ -4,6 +4,10 @@ Branch `colab-support` · values read from the code, model files and data in thi
 
 This document follows one patient record from the raw data to the final output, and lists every dataset, setting and threshold the framework uses, with the file where each is defined. Where a value was not chosen in this project (library defaults, the team's Phase 4 training), it says so.
 
+![Data pipeline of the framework](Thesis/fig_data_pipeline.png)
+
+*The same diagram and the full settings table are in Section 3.10 of the thesis (`Thesis/LLMTriage_Aiman_thesis.pdf`).*
+
 ---
 
 ## 1. Datasets
