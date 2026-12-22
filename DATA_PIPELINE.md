@@ -18,8 +18,8 @@ Both datasets come from the **MIMIC-IV-Ext Triage Instruction Corpus (MIETIC)**,
 
 | Property | Value |
 | --- | --- |
-| Rows | 9,629 instruction–response pairs |
-| Distinct narratives | about 5,500 |
+| Rows | 9,629 instruction–response pairs (9,630 rows minus one repeated header row; 2 pairs have an empty response) |
+| Distinct narratives | 5,601 |
 | Columns | `instruction`, `input` (the triage narrative), `output` (a written rationale) |
 | Used for | Fine-tuning Qwen2.5-3B-Instruct (Phase 4) |
 
@@ -29,7 +29,7 @@ The instructions follow the ESI decision points:
 | --- | --- | --- |
 | Does the patient need an immediate life-saving intervention? | A | 3,001 |
 | Is this a high-risk situation, new confusion or severe pain? | B | 3,001 |
-| How many resources will the visit need? | D (resources) | 3,627 |
+| How many resources will the visit need? | C (resources) | 3,627 |
 
 ESI levels mentioned in the responses are dominated by high acuity (about 2,900 ESI 2, 740 ESI 1, 230 ESI 3, 100 ESI 4, 2 ESI 5).
 

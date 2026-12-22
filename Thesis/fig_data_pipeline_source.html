@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Liberation Sans",Arial,sans-serif;background:#fff;color:#1d232b}
+#c{width:1500px;padding:18px 20px 20px}
+.row{display:grid;gap:18px}
+.r3{grid-template-columns:1fr 1fr 1fr}
+.src{display:grid;grid-template-columns:2fr 1fr;gap:18px}
+.b{border:2px solid #4a5562;border-radius:8px;padding:10px 13px;background:#fff;font-size:14.5px;line-height:1.38}
+.b h4{font-size:15.5px;margin-bottom:4px}
+.b code,.b .m{font-family:"Liberation Mono",monospace;font-size:13px}
+.data{background:#eef1f5}
+.out{background:#fdf1e3;border-color:#b8701f}
+.int{background:#f7e1e4;border-color:#b42b3c}
+.lane{display:flex;flex-direction:column}
+.lt{font-size:17px;font-weight:700;padding:8px 10px;border-radius:6px;color:#fff;margin-bottom:10px;text-align:center}
+.l1{background:#3f6c8f}.l2{background:#7b4f8f}.l3{background:#5b7a3a}
+.ph{display:inline-block;font-size:12px;font-weight:700;color:#fff;background:#4a5562;border-radius:4px;padding:1px 6px;margin-right:6px;vertical-align:1px}
+.ar{text-align:center;color:#4a5562;font-size:18px;line-height:20px;height:22px}
+.note{font-size:13px;color:#4a5562;font-style:italic;margin-top:5px}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px}
+.cond{border:1.5px dashed #7b4f8f;border-radius:6px;padding:5px 7px;font-size:13.5px;background:#f6f0f9}
+.zone{font-size:14px;font-weight:700;color:#4a5562;margin:4px 0 6px}
+ul{margin:2px 0 0 17px}li{margin:1px 0}
+.ex{font-size:13px;background:#f6f0f9;border-left:3px solid #7b4f8f;padding:4px 7px;margin-top:5px}
+.contrast{border:2px solid #4a5562;border-radius:8px;padding:9px 13px;font-size:14.5px;line-height:1.4;background:#fafbfc;margin-top:14px}
+</style></head><body><div id="c">
+
+<div class="zone">SOURCE DATA (Phases 1–2: MIMIC-IV-Ext Triage Instruction Corpus, PhysioNet credentialed access)</div>
+<div class="src">
+ <div class="b data"><h4><span class="ph">Phase 2</span>Evaluation set: <code>MIETIC-validate-samples.csv</code> = <code>prepared_dataset.csv</code></h4>
+ 50 emergency visits × 57 columns:
+ <ul>
+  <li>identifiers and times (5): <code>subject_id, stay_id, hadm_id, intime, outtime</code></li>
+  <li>demographics (4): <code>age, gender, race</code> (9 values), <code>arrival_transport</code> (ambulance 25, walk-in 18, unknown 7)</li>
+  <li>triage vital signs (7): <code>temperature</code> (°F), <code>heartrate, resprate, o2sat, sbp, dbp, pain</code>; missing 17, 12, 14, 13, 13, 14, 5, plus 7 pain entries written as text</li>
+  <li>text (2): <code>chiefcomplaint</code>; triage narrative <code>tiragecase</code> (median 83 words)</li>
+  <li>label: <code>acuity</code> = ESI 1–5 (22, 14, 7, 5, 2); expert panel: 3 opinions + <code>Final Decision</code> (36 RETAIN, 14 REMOVE)</li>
+  <li>after-triage outcomes (34): disposition, ventilation, ICU/surgery transfer, medications, procedures, <code>resources_used</code>, …</li>
+ </ul>
+ <div class="note">Explored with ydata-profiling and Sweetviz reports (Phase 2).</div></div>
+ <div class="b data"><h4><span class="ph">Phase 1</span>Fine-tuning corpus: <code>MIETIC.csv</code></h4>
+ 9,630 rows; 1 repeated header row → <b>9,629 pairs</b> (2 with empty response) on 5,601 distinct narratives (median 77 words).<br>
+ Columns <code>instruction</code>, <code>input</code> (narrative), <code>output</code> (rationale, mean 243 words). Three instructions, one per ESI decision point:
+ <ul><li>A, life-saving intervention: 3,001</li><li>B, high risk, confusion, severe pain: 3,001</li><li>C, number of resources: 3,627</li></ul></div>
+</div>
+
+<div class="row r3" style="margin-top:6px">
+ <div class="ar">▼</div><div class="ar">▼</div><div class="ar">▼</div>
+</div>
+
+<div class="row r3">
+<!-- LANE 1 -->
+<div class="lane">
+ <div class="lt l1">Structured path → XGBoost</div>
+ <div class="b"><h4><span class="ph">Phase 3</span>1 · Clean</h4>
+ Pain entries <span class="m">Critical, crit, UA, uta, unable</span> (n = 7) → missing; pain → numeric. Duplicate rows checked (none). <code>intime</code>, <code>outtime</code> → datetime. Categorical values checked (unchanged).</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 3</span>2 · Impute</h4>
+ Each vital sign: missing → median of the 50 cases (temperature 98.1 °F, HR 85, RR 18, SpO2 99, SBP 138, DBP 75.5, pain 5.5).</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 3</span>3 · Engineer and encode</h4>
+ ED length of stay (h) = outtime − intime; age group (0, 18, 35, 50, 65, 120). One-hot, first level dropped: gender, race, arrival transport, age group. Label-encoded: disposition, Final Decision.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 3</span>4 · Standardise</h4>
+ <span class="m">StandardScaler</span>, z = (x − mean) / sd, on 10 continuous columns (age, 7 vitals, resources used, length of stay); IDs and times dropped → <code>preprocessed_dataset.csv</code>, 50 × 65.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 5</span>5 · Select features and target</h4>
+ 11 features: age, temperature, heart rate, resp. rate, SpO2, SBP, DBP, pain (z-scores), <code>gender_M</code>, <code>arrival_transport_UNKNOWN</code>, <code>…_WALK IN</code> (ambulance = reference). Target y = acuity − 1 (0–4). After-triage columns excluded to prevent leakage.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 5</span>6 · Select and train the model</h4>
+ Stratified 2-fold CV: decision tree / random forest / XGBoost, weighted F1 0.463 / 0.557 / 0.558 → XGBoost (<span class="m">multi:softprob</span>, 100 trees, η 0.3, depth 6, seed 42), refitted on all 50 → <code>triage_ml_model.pkl</code>.</div>
+ <div class="ar">▼</div>
+ <div class="b out"><h4>Output</h4>P(ESI 1–5) → ESI = most probable class, confidence = its probability.
+ <div class="note">Testing (Phase 10): leave-one-out, 50 refits on 49 cases each. Medians and scaler were fitted on all 50 cases beforehand (no labels used).</div></div>
+</div>
+
+<!-- LANE 2 -->
+<div class="lane">
+ <div class="lt l2">Text path → Qwen (each test case)</div>
+ <div class="b"><h4><span class="ph">Phase 10</span>1 · Take the narrative</h4>
+ Narrative <code>tiragecase</code> only. The label <code>acuity</code> and the expert columns are never passed to the model.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 10</span>2 · Remove vital signs from the text</h4>
+ <span class="m">strip_vitals</span>: regular expressions delete sentences reporting vital signs and inline values (e.g. “BP 180/104”), so every case starts without vitals.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 9</span>3 · Write the vitals as a sentence</h4>
+ From the <b>raw</b> structured columns: not imputed, not scaled. Temperature °F → °C = (F − 32) / 1.8. Missing values and text pain entries are left out.
+ <div class="ex">Example: “On arrival, vital signs were blood pressure 117/68, heart rate 122, respiratory rate 40, SpO2 94%, temperature 37.0 °C (98.6 °F), and pain 8/10. The patient was transported by ambulance.”</div>
+ <div class="split"><div class="cond"><b>Narrative only:</b> step 2 text, no sentence</div><div class="cond"><b>Narrative + vitals</b> (and full pipeline): sentence appended</div></div></div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 5</span>4 · Build the prompt</h4>
+ Chat format: <span class="m">system</span> = ESI v4 triage instruction (decision points A–D, reason in under 120 words); <span class="m">user</span> = narrative (+ vitals sentence); then the assistant turn. Tokenised with the Qwen tokenizer.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 5</span>5 · Run the model</h4>
+ Qwen2.5-3B-Instruct, 4-bit NF4 + LoRA adapter. Greedy reasoning up to 220 tokens → cue “Final answer - ESI level (1-5):” appended.</div>
+ <div class="ar">▼</div>
+ <div class="b out"><h4>Output</h4>Probabilities of the digits 1–5 at the first digit written (within 8 tokens), renormalised → ESI = most probable, confidence = its probability; no prediction if the digits hold 5% of the probability or less.
+ <div class="note">Live interface: vitals entered in °C; the sentence is added only if the narrative does not already report two or more vital signs.</div></div>
+</div>
+
+<!-- LANE 3 -->
+<div class="lane">
+ <div class="lt l3">Qwen fine-tuning (done once)</div>
+ <div class="b"><h4><span class="ph">Phase 4</span>1 · Training pairs</h4>
+ 9,629 MIETIC pairs: instruction + narrative → written rationale. Vital signs appear inside the narratives as words, mostly in °F.
+ <div class="note">Levels named in the rationales: ESI 2 ≈ 2,900, ESI 1 ≈ 740, ESI 3 ≈ 230, ESI 4 ≈ 100, ESI 5: 2.</div></div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 4</span>2 · Format and tokenise</h4>
+ Chat format with the Qwen tokenizer (151,665 tokens incl. special tokens). The exact training template was not kept in the repository.</div>
+ <div class="ar">▼</div>
+ <div class="b"><h4><span class="ph">Phase 4</span>3 · QLoRA training</h4>
+ Base Qwen2.5-3B-Instruct frozen in 4-bit NF4. LoRA rank 16, α 32, dropout 0.05 on the q, k, v, o attention projections: ≈ 7.4 M trainable parameters. Epochs, learning rate and batch size not recorded.</div>
+ <div class="ar">▼</div>
+ <div class="b out"><h4>Output</h4><code>adapter_model.safetensors</code> (29.5 MB) + tokenizer files → loaded in step 5 of the text path.</div>
+ <div class="b" style="margin-top:14px;border-style:dashed"><h4>Separation from the test set</h4>
+ The 9,629 pairs are never used for testing. 12 of the 50 evaluation narratives also occur in the corpus (10 of the 36 confirmed); Qwen scored 50% on them and 62% on the rest (Section 5.7).</div>
+</div>
+</div>
+
+<div class="row r3" style="margin-top:6px"><div class="ar">▼</div><div class="ar">▼</div><div></div></div>
+<div class="row" style="grid-template-columns:2fr 1fr;gap:18px">
+ <div class="b int"><h4><span class="ph">Phase 8</span>Integration and testing</h4>
+ Final ESI = the more urgent of the two levels (XGBoost alone if Qwen gives no prediction) → guardrails and review triggers → scored on the <b>36 RETAIN cases</b> against <code>acuity</code>, and on all 50 as a secondary analysis (Phase 10).</div>
+ <div></div>
+</div>
+
+<div class="contrast"><b>One patient, two representations.</b> XGBoost receives 11 numbers: vital signs imputed with the median and standardised, plus three 0/1 indicators. Qwen receives words: the narrative, and the same vital signs as a sentence with their raw values, where a missing value is simply absent. Neither model sees the label when it makes a prediction.</div>
+</div></body></html>
